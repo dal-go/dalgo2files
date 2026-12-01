@@ -2,7 +2,9 @@ package dalgo2files
 
 import (
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -105,7 +107,7 @@ func (d database) Get(_ context.Context, record dalrecord.Record) error {
 		// Allow accessing target data by marking no error temporarily
 		record.SetError(nil) // nil normalizes to record.ErrNoError internally
 		target := record.Data()
-		if err = json.Unmarshal(data, target); err != nil {
+		if err = json.Unmarshal(data, target, jsonv1.DefaultOptionsV1()); err != nil {
 			return record.SetError(err).Error()
 		}
 		return nil
@@ -120,9 +122,9 @@ func (d database) Get(_ context.Context, record dalrecord.Record) error {
 			return record.SetError(err).Error()
 		}
 		defer func() { _ = f.Close() }()
-		dec := json.NewDecoder(f)
+		dec := jsontext.NewDecoder(f, jsonv1.DefaultOptionsV1())
 		// Expect an array of objects: [{"id": <id>, "data": <record>}, ...]
-		tok, err := dec.Token()
+		err = readCollectionStart(dec)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				record.SetError(dal.NewErrNotFoundByKey(key, nil))
@@ -130,25 +132,29 @@ func (d database) Get(_ context.Context, record dalrecord.Record) error {
 			}
 			return record.SetError(err).Error()
 		}
-		if delim, ok := tok.(json.Delim); !ok || delim != '[' {
-			return record.SetError(fmt.Errorf("invalid JSON format for single-file collection: expected array")).Error()
-		}
 		idStr := fmt.Sprintf("%v", key.ID)
-		for dec.More() {
-			var wrapper map[string]json.RawMessage
-			if err = dec.Decode(&wrapper); err != nil {
+		for {
+			more, err := collectionHasMore(dec)
+			if err != nil {
+				return record.SetError(err).Error()
+			}
+			if !more {
+				break
+			}
+			var wrapper map[string]jsonv1.RawMessage
+			if err = decodeCollectionEntry(dec, &wrapper); err != nil {
 				return record.SetError(err).Error()
 			}
 			var wid string
 			if v, ok := wrapper["id"]; ok {
-				_ = json.Unmarshal(v, &wid)
+				_ = json.Unmarshal(v, &wid, jsonv1.DefaultOptionsV1())
 			}
 			if wid == idStr {
 				// Found, unmarshal data
 				record.SetError(nil) // nil normalizes to record.ErrNoError internally
 				target := record.Data()
 				if v, ok := wrapper["data"]; ok {
-					if err = json.Unmarshal(v, target); err != nil {
+					if err = json.Unmarshal(v, target, jsonv1.DefaultOptionsV1()); err != nil {
 						return record.SetError(err).Error()
 					}
 					return nil
@@ -185,27 +191,31 @@ func (d database) Exists(_ context.Context, key *dalrecord.Key) (bool, error) {
 			return false, err
 		}
 		defer func() { _ = f.Close() }()
-		dec := json.NewDecoder(f)
+		dec := jsontext.NewDecoder(f, jsonv1.DefaultOptionsV1())
 		// Expect array as above
-		tok, err := dec.Token()
+		err = readCollectionStart(dec)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return false, nil
 			}
 			return false, err
 		}
-		if delim, ok := tok.(json.Delim); !ok || delim != '[' {
-			return false, fmt.Errorf("invalid JSON format for single-file collection: expected array")
-		}
 		idStr := fmt.Sprintf("%v", key.ID)
-		for dec.More() {
-			var wrapper map[string]json.RawMessage
-			if err = dec.Decode(&wrapper); err != nil {
+		for {
+			more, err := collectionHasMore(dec)
+			if err != nil {
+				return false, err
+			}
+			if !more {
+				break
+			}
+			var wrapper map[string]jsonv1.RawMessage
+			if err = decodeCollectionEntry(dec, &wrapper); err != nil {
 				return false, err
 			}
 			var wid string
 			if v, ok := wrapper["id"]; ok {
-				_ = json.Unmarshal(v, &wid)
+				_ = json.Unmarshal(v, &wid, jsonv1.DefaultOptionsV1())
 				if wid == idStr {
 					return true, nil
 				}
